@@ -6259,6 +6259,17 @@ function OfflineEnvironment.create(host, hostGame)
 		getcustomasset = lookup("getcustomasset") or lookup("getsynasset"),
 	})
 
+	local externalRequest = lookup("request")
+	if type(externalRequest) ~= "function" then externalRequest = lookup("http_request") end
+	if type(externalRequest) ~= "function" then
+		local syn = lookup("syn")
+		externalRequest = type(syn) == "table" and syn.request or nil
+	end
+	if type(externalRequest) ~= "function" then
+		local http = lookup("http")
+		externalRequest = type(http) == "table" and http.request or nil
+	end
+
 	for name, callback in files do
 		environment[name] = callback
 	end
@@ -6271,6 +6282,7 @@ function OfflineEnvironment.create(host, hostGame)
 
 	environment.request = request
 	environment.http_request = request
+	environment.__externalRequest = externalRequest
 	environment.http = {request = request}
 	environment.syn = {request = request, protect_gui = environment.protectgui, getcustomasset = files.getcustomasset}
 	environment.WebSocket = {connect = function() error("WebSocket unavailable offline", 0) end}
@@ -23681,8 +23693,32 @@ FarmRuntime.Webhook.prestiges = {[0] = "", "I", "II", "III", "IV", "V", "VI", "V
 FarmRuntime.Webhook.statuses = {waiting = "Waiting", farming = "Farming", spectating = "Spectating", full = "Full bag"}
 
 function FarmRuntime.Webhook.valid(url)
-	return type(url) == "string" and (url:match("^offline://[%w%.]*discord%.com/api/webhooks/%d+/[%w%-_]+") ~= nil
-		or url:match("^offline://[%w%.]*discordapp%.com/api/webhooks/%d+/[%w%-_]+") ~= nil)
+	if type(url) ~= "string" then return false end
+	url = url:gsub("^offline://", "https://", 1)
+	return url:match("^https?://[%w%-%.]*discord%.com/api/webhooks/%d+/[%w%._%-]+/?$") ~= nil
+		or url:match("^https?://[%w%-%.]*discordapp%.com/api/webhooks/%d+/[%w%._%-]+/?$") ~= nil
+end
+
+function FarmRuntime.Webhook.transportURL(url)
+	return tostring(url or ""):gsub("^offline://", "https://", 1)
+end
+
+function FarmRuntime.Webhook.executeURL(url)
+	url = FarmRuntime.Webhook.transportURL(url)
+	return url .. (url:find("?", 1, true) and "&" or "?") .. "wait=true"
+end
+
+function FarmRuntime.Webhook.transportPayload(value)
+	if type(value) == "string" then
+		return FarmRuntime.Webhook.transportURL(value)
+	end
+	if type(value) ~= "table" then return value end
+
+	local result = {}
+	for key, item in pairs(value) do
+		result[key] = FarmRuntime.Webhook.transportPayload(item)
+	end
+	return result
 end
 
 function FarmRuntime.Webhook.number(value)
@@ -23727,8 +23763,8 @@ function FarmRuntime.Webhook.getIcons(state)
 	if state.icons then return state.icons end
 
 	local context, environment = state.context, state.context.environment
-	state.icons = FarmRuntime.Webhook.icons
-	pcall(function()
+	state.icons = table.clone(FarmRuntime.Webhook.icons)
+	environment.task.spawn(function()
 		local response = context.http:JSONDecode(environment.game:HttpGet("offline://thumbnails.roblox.com/v1/assets?assetIds=3150319038,121588790682191&returnPolicy=PlaceHolder&size=250x250&format=Png&isCircular=false"))
 		local icons = table.clone(FarmRuntime.Webhook.icons)
 		for _, item in response.data or {} do
@@ -23792,6 +23828,21 @@ function FarmRuntime.Webhook.embed(state, kind, reason)
 	table.insert(fields, {name = "рџ“Ќ Status", value = FarmRuntime.Webhook.statuses[status] or tostring(status), inline = true})
 	table.insert(fields, {name = "вЏ± Runtime", value = FarmRuntime.Webhook.duration(environment.os.clock() - state.startAt), inline = true})
 
+	fields = {
+		{name = "Session", value = "**+" .. number(session) .. "**", inline = true},
+		{name = "Per hour", value = "~" .. number(rate * 60), inline = true},
+		{name = "Since last report", value = "+" .. number(math.max(session - (state.lastSess or 0), 0)), inline = true},
+	}
+	if profile.candies ~= nil then table.insert(fields, {name = "Candies", value = number(profile.candies), inline = true}) end
+	if profile.coins then table.insert(fields, {name = "Coins", value = number(profile.coins), inline = true}) end
+	table.insert(fields, {name = "All-time farmed", value = number(total), inline = true})
+	if profile.level then
+		local prestige = FarmRuntime.Webhook.prestiges[profile.prestige or 0] or tostring(profile.prestige)
+		table.insert(fields, {name = "Level", value = tostring(profile.level) .. (prestige ~= "" and " - " .. prestige or ""), inline = true})
+	end
+	table.insert(fields, {name = "Status", value = FarmRuntime.Webhook.statuses[status] or tostring(status), inline = true})
+	table.insert(fields, {name = "Runtime", value = FarmRuntime.Webhook.duration(environment.os.clock() - state.startAt), inline = true})
+
 	local title = kind == "test" and "Webhook Connected" or "Auto Farm Report"
 	local color = profile.candies ~= nil and 16753920 or 16104778
 	local description = string.format("**Player** `%s`\n**Server** `%s`", context.player.Name, tostring(environment.game.JobId):sub(1, 8))
@@ -23806,14 +23857,21 @@ end
 
 function FarmRuntime.Webhook.post(state, payload)
 	local environment = state.context.environment
-	local request = environment.syn and environment.syn.request or environment.http_request or environment.request or environment.http and environment.http.request
+	local request = environment.__externalRequest
+	if type(request) ~= "function" then
+		request = environment.syn and environment.syn.request or environment.http_request or environment.request or environment.http and environment.http.request
+	end
 	if type(request) ~= "function" then return false, "no http" end
 
-	local body = state.context.http:JSONEncode(payload)
-	local ok, response = pcall(request, {Url = state.cfg.url, Method = "POST", Headers = {["Content-Type"] = "application/json"}, Body = body})
+	local usingExternalRequest = type(environment.__externalRequest) == "function"
+	local bodyPayload = usingExternalRequest and FarmRuntime.Webhook.transportPayload(payload) or payload
+	local body = state.context.http:JSONEncode(bodyPayload)
+	local url = usingExternalRequest and FarmRuntime.Webhook.executeURL(state.cfg.url) or state.cfg.url
+	local ok, response = pcall(request, {Url = url, Method = "POST", Headers = {["Content-Type"] = "application/json"}, Body = body})
 	if not ok then return false, tostring(response) end
 
-	local status = type(response) == "table" and tonumber(response.StatusCode or response.status) or 0
+	local status = type(response) == "table" and tonumber(response.StatusCode or response.status or response.status_code or response.code) or 0
+	if status == 0 and type(response) == "table" and response.Success == true then status = 200 end
 	return status >= 200 and status < 300, status
 end
 
@@ -23863,7 +23921,7 @@ function FarmRuntime.Webhook.controls(state, requestedSection)
 	pcall(function()
 		local native = section:LastSection()
 		if not native or not native.Input then return end
-		native:Input({Text = translation.tr("Webhook URL"), Placeholder = "offline://discord.com/api/webhooks/...", Default = settings.url, Live = true, Callback = function(value)
+		native:Input({Text = translation.tr("Webhook URL"), Placeholder = "https://discord.com/api/webhooks/...", Default = settings.url, Live = true, Callback = function(value)
 			settings.url = tostring(value or ""):gsub("^%s+", ""):gsub("%s+$", "")
 			FarmRuntime.Webhook.save(state)
 		end})
